@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import json
-import logging
+import os
+import tempfile
 from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Dict, List
 
 from ..models.harvest import ClipResult, VideoCandidate
-
-logger = logging.getLogger(__name__)
+from .search import canonicalize_url
 
 
 @dataclass
@@ -28,6 +28,8 @@ class HarvestMemory:
 
     def add_accepted(self, clip: ClipResult, source_query: str = "") -> None:
         """Record an accepted clip."""
+        clip.source_url = canonicalize_url(clip.source_url)
+        clip.query = source_query or clip.query
         self.accepted_clips.append(clip)
         self.total_duration += clip.duration
         if source_query:
@@ -37,17 +39,33 @@ class HarvestMemory:
 
     def add_rejected(self, url: str, reason: str) -> None:
         """Record a rejected candidate."""
-        self.rejected[url] = reason
+        self.rejected[canonicalize_url(url)] = reason
 
     def is_url_seen(self, url: str) -> bool:
         """Check if we already tried this URL."""
-        seen_urls = {c.url for c in self.found_candidates}
-        seen_urls.update(self.rejected.keys())
-        return url in seen_urls
+        return canonicalize_url(url) in self.seen_urls
+
+    @property
+    def seen_urls(self) -> set[str]:
+        return ({c.url for c in self.found_candidates}
+                | set(self.rejected) | {c.source_url for c in self.accepted_clips})
 
     def add_candidates(self, candidates: List[VideoCandidate]) -> None:
         """Track candidates we've seen."""
-        self.found_candidates.extend(candidates)
+        for candidate in candidates:
+            candidate.url = canonicalize_url(candidate.url)
+            self.found_candidates.append(candidate)
+
+    def export_dataset(self, path: Path) -> None:
+        """Append missing clips, including any saved just before an interruption."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a+", encoding="utf-8") as stream:
+            stream.seek(0)
+            existing = {json.loads(line)["clip_path"] for line in stream if line.strip()}
+            for clip in self.accepted_clips:
+                if clip.clip_path not in existing:
+                    stream.write(json.dumps(asdict(clip), ensure_ascii=False) + "\n")
+                    existing.add(clip.clip_path)
 
     def successful_queries(self) -> List[str]:
         """Queries that led to at least one accepted clip."""
@@ -84,9 +102,10 @@ class HarvestMemory:
 
     # ── Persistence ──────────────────────────────────────────────────
 
-    def save(self, path: str) -> None:
+    def save(self, path: str | Path) -> None:
         """Persist memory to a JSON file."""
         data = {
+            "found_candidates": [asdict(c) for c in self.found_candidates],
             "tried_queries": self.tried_queries,
             "accepted_clips": [asdict(c) for c in self.accepted_clips],
             "rejected": self.rejected,
@@ -94,19 +113,33 @@ class HarvestMemory:
             "iteration": self.iteration,
             "total_duration": self.total_duration,
         }
-        Path(path).write_text(json.dumps(data, indent=2))
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        stream = tempfile.NamedTemporaryFile(
+            mode="w", dir=path.parent, encoding="utf-8", delete=False
+        )
+        temp = Path(stream.name)
+        try:
+            with stream:
+                json.dump(data, stream, indent=2, ensure_ascii=False)
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
 
     @classmethod
-    def load(cls, path: str) -> HarvestMemory:
+    def load(cls, path: str | Path) -> HarvestMemory:
         """Load memory from a JSON file."""
-        raw = json.loads(Path(path).read_text())
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        raw = json.loads(path.read_text(encoding="utf-8"))
         mem = cls()
         mem.tried_queries = raw.get("tried_queries", [])
-        mem.accepted_clips = [
-            ClipResult(**c) for c in raw.get("accepted_clips", [])
-        ]
-        mem.rejected = raw.get("rejected", {})
+        mem.add_candidates([VideoCandidate(**c) for c in raw.get("found_candidates", [])])
+        for clip in raw.get("accepted_clips", []):
+            mem.add_accepted(ClipResult(**clip))
+        for url, reason in raw.get("rejected", {}).items():
+            mem.add_rejected(url, reason)
         mem._query_to_clips = raw.get("query_to_clips", {})
         mem.iteration = raw.get("iteration", 0)
-        mem.total_duration = raw.get("total_duration", 0.0)
+        mem.total_duration = raw.get("total_duration", mem.total_duration)
         return mem

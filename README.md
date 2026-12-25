@@ -22,7 +22,7 @@ The LLM steers the entire search strategy. Each iteration, it sees which queries
 ## Requirements
 
 - Python 3.10+
-- ffmpeg on PATH
+- ffmpeg and ffprobe on PATH
 - An LLM API key (OpenAI, Anthropic, Gemini, Groq, OpenRouter, Ollama, etc.)
 
 ## Install
@@ -44,7 +44,15 @@ This opens a menu:
 - **Harvest Videos** — describe footage, watch it scrape
 - **Settings** — pick text/vision models and API keys (saved to `settings.yaml`)
 
-Settings auto-save. On next launch, Lelouch loads them from `settings.yaml` in the current directory.
+Choose **Done** to save settings. Ctrl+C discards edits.
+
+Combine these options as needed in the interactive menu launcher.
+
+- `--simple` prints progress as plain lines.
+- `--resume` continues from `harvest_output/harvest_state.json`. Enter the same request with the desired total duration, including clips already collected.
+- `--accept-on-refusal` accepts unverified footage when the vision model refuses in plain text. By default Lelouch rejects it.
+
+Lelouch checkpoints each evaluated video and appends clip metadata to `harvest_output/dataset.jsonl`. Existing clips keep their filenames.
 
 ## Supported platforms
 

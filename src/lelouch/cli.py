@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 import warnings
 from datetime import datetime
+from unittest.mock import patch
 
 import click
 from rich.console import Console
@@ -142,13 +143,17 @@ def _run_harvest(cfg: Config) -> None:
 
         from .agents.harvester import VideoHarvester
 
+        harvester = VideoHarvester(
+            cfg, llm,
+            resume="--resume" in sys.argv,
+            accept_on_refusal="--accept-on-refusal" in sys.argv,
+        )
         if _SIMPLE_MODE:
-            harvester = VideoHarvester(cfg, llm, event_callback=_simple_event_handler)
+            harvester.emit = _simple_event_handler
             result = harvester.harvest(harvest_request)
         else:
             from .tui.dashboard import HarvestTUI
 
-            harvester = VideoHarvester(cfg, llm)
             tui = HarvestTUI()
             result = tui.run(harvester, harvest_request)
 
@@ -207,8 +212,15 @@ def main():
             from .tui.settings import SettingsScreen
 
             screen = SettingsScreen(cfg)
-            cfg = screen.run()
-            # Auto-save after editing
+            # Questionary.ask normally converts Ctrl+C to the same exit as Done.
+            try:
+                with patch.object(questionary.Question, "ask", questionary.Question.unsafe_ask):
+                    updated = screen.run()
+            except KeyboardInterrupt:
+                continue
+            if updated is None:
+                continue
+            cfg = updated
             cfg.save_to_file(SETTINGS_FILE)
             console.print(f"[green]Settings saved to {SETTINGS_FILE}[/green]")
 

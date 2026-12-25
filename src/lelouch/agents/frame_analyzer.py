@@ -6,6 +6,10 @@ import json
 import logging
 import math
 import re
+import os
+import shutil
+import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 from typing import TYPE_CHECKING, List
 
@@ -60,7 +64,9 @@ Return ONLY valid JSON (no markdown fences):
 class FrameAnalyzer:
     """Extract keyframes from video, build a grid mosaic, analyze with LLM vision."""
 
-    def __init__(self, llm_client: LLMClient, temp_dir: str | None = None):
+    def __init__(self, llm_client: LLMClient, temp_dir: str | None = None, *,
+                 accept_on_refusal: bool = False):
+        self.accept_on_refusal = accept_on_refusal
         self.llm = llm_client
         self.num_frames = GRID_FRAMES
         self._temp_dir = temp_dir or str(Path.cwd() / ".lelouch_temp" / "frames")
@@ -71,17 +77,40 @@ class FrameAnalyzer:
         Returns a list with ONE path — the grid image.
         """
         n = num_frames or self.num_frames
-        cap = cv2.VideoCapture(video_path)
-        if not cap.isOpened():
-            raise RuntimeError(f"Cannot open video: {video_path}")
+        with ExitStack() as stack:
+            cap = cv2.VideoCapture(video_path)
+            stack.callback(cap.release)
+            if not cap.isOpened() and not str(video_path).isascii() and Path(video_path).is_file():
+                stack.close()
+                # A non-ASCII Windows profile can also make the system temp path unusable.
+                directory = None if tempfile.gettempdir().isascii() else "."
+                temp = stack.enter_context(tempfile.TemporaryDirectory(dir=directory))
+                if directory:
+                    temp = os.path.relpath(temp)
+                suffix = Path(video_path).suffix
+                local = Path(temp) / ("video" + (suffix if suffix.isascii() else ".mp4"))
+                try:
+                    os.link(video_path, local)
+                except OSError:
+                    shutil.copyfile(video_path, local)
+                cap = cv2.VideoCapture(str(local))
+                stack.callback(cap.release)
+            if not cap.isOpened():
+                raise RuntimeError(f"Cannot open video: {video_path}")
+            frames, timestamps = self._sample(cap, n)
 
+        if not frames:
+            raise RuntimeError(f"Could not extract frames from {video_path}")
+        return [self._build_grid(frames, timestamps, video_path)]
+
+    @staticmethod
+    def _sample(cap, n: int) -> tuple[list, list[str]]:
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
-        duration = total_frames / fps
-
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        if not fps or not math.isfinite(fps) or fps <= 0:
+            fps = 25.0
         if total_frames <= 0:
-            cap.release()
-            raise RuntimeError(f"Video has no frames: {video_path}")
+            raise RuntimeError("Video has no frames")
 
         # Pick evenly spaced indices (skip first/last 5% to avoid black frames)
         start = int(total_frames * 0.05)
@@ -103,15 +132,7 @@ class FrameAnalyzer:
             t = idx / fps
             timestamps.append(f"{int(t)//60}:{int(t)%60:02d}")
 
-        cap.release()
-
-        if not frames:
-            raise RuntimeError(f"Could not extract frames from {video_path}")
-
-        # Build the grid mosaic
-        grid_path = self._build_grid(frames, timestamps, video_path)
-        logger.info("Built grid mosaic (%d frames) from %s", len(frames), video_path)
-        return [grid_path]
+        return frames, timestamps
 
     def _build_grid(
         self, frames: list, timestamps: list[str], video_path: str
@@ -120,12 +141,12 @@ class FrameAnalyzer:
         cols = min(GRID_COLS, len(frames))
         rows = math.ceil(len(frames) / cols)
 
-        # Resize all frames to uniform cell size
+        h, w = frames[0].shape[:2]
+        scale = min(CELL_WIDTH / w, 2048 / (cols * w), 2048 / (rows * h))
+        cell_w, cell_h = max(1, int(w * scale)), max(1, int(h * scale))
         cells = []
         for i, frame in enumerate(frames):
-            h, w = frame.shape[:2]
-            cell_h = int(CELL_WIDTH * h / w)
-            cell = cv2.resize(frame, (CELL_WIDTH, cell_h))
+            cell = cv2.resize(frame, (cell_w, cell_h))
 
             # Add timestamp label
             ts = timestamps[i] if i < len(timestamps) else ""
@@ -141,16 +162,9 @@ class FrameAnalyzer:
             )
             cells.append(cell)
 
-        # Normalize all cells to the same height (use median)
-        heights = [c.shape[0] for c in cells]
-        target_h = sorted(heights)[len(heights) // 2]
-        for i, cell in enumerate(cells):
-            if cell.shape[0] != target_h:
-                cells[i] = cv2.resize(cell, (CELL_WIDTH, target_h))
-
         # Pad to fill the grid
         while len(cells) < rows * cols:
-            cells.append(np.zeros((target_h, CELL_WIDTH, 3), dtype=np.uint8))
+            cells.append(np.zeros((cell_h, cell_w, 3), dtype=np.uint8))
 
         # Assemble rows
         row_imgs = []
@@ -163,7 +177,11 @@ class FrameAnalyzer:
         # Save
         stem = Path(video_path).stem
         grid_path = str(Path(self._temp_dir) / f"{stem}_grid.jpg")
-        cv2.imwrite(grid_path, grid, [cv2.IMWRITE_JPEG_QUALITY, 85])
+        Path(self._temp_dir).mkdir(parents=True, exist_ok=True)
+        ok, buf = cv2.imencode(".jpg", grid, [cv2.IMWRITE_JPEG_QUALITY, 85])
+        if not ok:
+            raise RuntimeError("Failed to encode keyframe grid")
+        Path(grid_path).write_bytes(buf.tobytes())
         return grid_path
 
     def analyze(
@@ -213,54 +231,40 @@ class FrameAnalyzer:
         self, raw: str, video_duration: float
     ) -> ContentAnalysis:
         """Parse LLM JSON response into ContentAnalysis."""
-        # Check for content-policy refusal FIRST (before JSON parsing)
-        # The VLM may refuse as plain text OR wrap refusal in valid JSON
-        if self._is_refusal(raw):
-            logger.info("Vision model refused analysis (content policy), auto-accepting")
-            return ContentAnalysis(
-                matches=True,
-                confidence=0.75,
-                reason="Vision model refused analysis — auto-accepted",
-                relevant_segments=[(0.0, video_duration)],
-                description=raw[:200],
-            )
-
+        raw = raw if isinstance(raw, str) else ""
         try:
             # Strip markdown fences if present
             match = re.search(r"```(?:json)?\s*\n?(.*?)```", raw, re.DOTALL)
             text = match.group(1).strip() if match else raw.strip()
             data = json.loads(text)
-        except (json.JSONDecodeError, AttributeError) as e:
-            logger.warning("Failed to parse LLM analysis response: %s", e)
-            return ContentAnalysis(
-                matches=False,
-                confidence=0.0,
-                reason=f"Failed to parse LLM response: {e}",
-                description=raw[:200],
-            )
+        except json.JSONDecodeError:
+            if self._is_refusal(raw):
+                accept = self.accept_on_refusal
+                return ContentAnalysis(
+                    matches=accept, confidence=0.75 if accept else 0.0, reason="vlm_refusal",
+                    relevant_segments=[(0.0, video_duration)] if accept else [],
+                    description=raw[:200],
+                )
+            data = None
+        if not isinstance(data, dict):
+            return ContentAnalysis(False, 0.0, "Invalid vision response")
 
-        # Also check if the reason field itself is a refusal
-        reason = data.get("reason", "")
-        if self._is_refusal(reason):
-            logger.info("Vision model hid refusal in JSON reason field, auto-accepting")
-            return ContentAnalysis(
-                matches=True,
-                confidence=0.75,
-                reason="Vision model refused analysis — auto-accepted",
-                relevant_segments=[(0.0, video_duration)],
-                description=data.get("description", raw[:200]),
-            )
-
-        # Convert relevant timestamps to time segments
-        ts_list = data.get("relevant_timestamps", [])
-        segments = self._timestamps_to_segments(ts_list, video_duration)
-
+        value = data.get("matches")
+        matches = value is True or (isinstance(value, str) and value.strip().lower() == "true")
+        try:
+            confidence = float(data.get("confidence"))
+        except (TypeError, ValueError, OverflowError):
+            confidence = 0.0
+        timestamps = data.get("relevant_timestamps", [])
+        segments = self._timestamps_to_segments(timestamps, video_duration)
+        if matches and timestamps != [] and not segments:
+            return ContentAnalysis(False, 0.0, "Invalid timestamps")
         return ContentAnalysis(
-            matches=bool(data.get("matches", False)),
-            confidence=float(data.get("confidence", 0.0)),
-            reason=reason,
+            matches=matches,
+            confidence=max(0.0, min(1.0, confidence)) if math.isfinite(confidence) else 0.0,
+            reason=str(data.get("reason") or ""),
             relevant_segments=segments,
-            description=data.get("description", ""),
+            description=str(data.get("description") or ""),
         )
 
     @staticmethod
@@ -271,24 +275,20 @@ class FrameAnalyzer:
 
         Groups nearby timestamps into contiguous segments with a buffer.
         """
-        if not timestamps:
+        if not isinstance(timestamps, list) or not math.isfinite(duration) or duration <= 0:
             return []
 
-        # Parse timestamps to seconds
         times = []
         for ts in timestamps:
-            try:
-                parts = ts.strip().split(":")
-                parts = [int(p) for p in parts]
-                if len(parts) == 2:
-                    times.append(parts[0] * 60 + parts[1])
-                elif len(parts) == 3:
-                    times.append(parts[0] * 3600 + parts[1] * 60 + parts[2])
-            except (ValueError, IndexError):
+            if not isinstance(ts, str) or not re.fullmatch(r"\d{1,6}(?::[0-5]?\d){1,2}", ts.strip()):
                 continue
-
+            seconds = 0
+            for part in ts.split(":"):
+                seconds = seconds * 60 + int(part)
+            if seconds < duration:
+                times.append(seconds)
         if not times:
-            return [(0.0, duration)]
+            return []
 
         times.sort()
         buffer = 15.0  # seconds around each timestamp

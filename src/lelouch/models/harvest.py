@@ -54,6 +54,10 @@ class ClipResult:
     start_time: float
     end_time: float
     confidence: float
+    platform: str = "unknown"
+    description: str = ""
+    criteria: List[str] = field(default_factory=list)
+    query: str = ""
 
 
 @dataclass

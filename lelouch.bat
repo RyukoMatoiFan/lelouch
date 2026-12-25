@@ -1,4 +1,6 @@
 @echo off
+chcp 65001 >nul
+set PYTHONUTF8=1
 title Lelouch - Video Harvester
 cd /d "%~dp0"
 
@@ -29,4 +31,8 @@ goto :run
 call .venv\Scripts\activate.bat
 
 :run
-python -m lelouch --simple %*
+if "%~1"=="" (
+    python -m lelouch --simple
+) else (
+    python -m lelouch %*
+)

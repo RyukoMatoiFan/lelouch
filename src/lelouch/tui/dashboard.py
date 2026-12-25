@@ -206,10 +206,20 @@ class HarvestTUI:
                     style="bold",
                 )
 
+            case "resumed":
+                mem = args[0]
+                d.status.collected = mem.total_duration
+                d.status.clips_accepted = len(mem.accepted_clips)
+                d.status.clips_rejected = len(mem.rejected)
+                d.status.iteration = mem.iteration
+                d.status.max_iterations += mem.iteration
+                for clip in mem.accepted_clips:
+                    d.clips.add(clip)
+
             case "iteration_start":
                 n = args[0]
                 d.status.iteration = n
-                d.status.status = "Generating queries"
+                d.status.status = "Planning"
                 self._search_counts = []
                 d.activity.add(f"\u2500\u2500 iteration {n} \u2500\u2500", style="bold cyan")
 

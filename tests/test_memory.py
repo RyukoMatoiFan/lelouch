@@ -1,8 +1,9 @@
 """Tests for HarvestMemory state tracking."""
 
 import json
-import tempfile
-from pathlib import Path
+from unittest.mock import patch
+
+import pytest
 
 from lelouch.agents.harvest_memory import HarvestMemory
 from lelouch.models.harvest import ClipResult, VideoCandidate
@@ -35,8 +36,8 @@ class TestHarvestMemory:
     def test_add_rejected(self):
         mem = HarvestMemory()
         mem.add_rejected("http://example.com/bad", "no match")
-        assert "http://example.com/bad" in mem.rejected
-        assert mem.rejected["http://example.com/bad"] == "no match"
+        assert "https://example.com/bad" in mem.rejected
+        assert mem.rejected["https://example.com/bad"] == "no match"
 
     def test_is_url_seen_candidates(self):
         mem = HarvestMemory()
@@ -74,7 +75,7 @@ class TestHarvestMemory:
         assert "45.0s" in ctx
         assert "query1" in ctx
 
-    def test_save_and_load_roundtrip(self):
+    def test_save_and_load_roundtrip(self, tmp_path):
         mem = HarvestMemory()
         mem.tried_queries = ["q1", "q2"]
         mem.add_accepted(_make_clip(duration=15.0), source_query="q1")
@@ -82,17 +83,37 @@ class TestHarvestMemory:
         mem.iteration = 5
         mem.total_duration = 15.0
 
-        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:
-            path = f.name
-
+        path = tmp_path / "сессия" / "state.json"
+        mem.add_candidates([VideoCandidate("https://youtu.be/xyz?si=test", "Клип")])
         mem.save(path)
         loaded = HarvestMemory.load(path)
 
         assert loaded.tried_queries == ["q1", "q2"]
         assert len(loaded.accepted_clips) == 1
         assert loaded.accepted_clips[0].duration == 15.0
-        assert loaded.rejected == {"http://bad.com": "no match"}
+        assert loaded.rejected == {"https://bad.com": "no match"}
         assert loaded.iteration == 5
         assert loaded.total_duration == 15.0
 
-        Path(path).unlink()
+        assert "Клип" in path.read_text(encoding="utf-8")
+        assert loaded.is_url_seen("http://m.youtube.com/watch?v=xyz&t=1")
+        assert loaded.is_url_seen("https://example.com/v1")
+
+
+def test_export_once(tmp_path):
+    mem = HarvestMemory()
+    mem.add_accepted(_make_clip(), "город")
+    path = tmp_path / "dataset.jsonl"
+    mem.export_dataset(path)
+    mem.export_dataset(path)
+    assert json.loads(path.read_text(encoding="utf-8"))["query"] == "город"
+
+def test_atomic_checkpoint_failure(tmp_path):
+    path = tmp_path / "state.json"
+    memory = HarvestMemory()
+    memory.save(path)
+    memory.iteration = 3
+    with patch("os.replace", side_effect=OSError("write failed")), pytest.raises(OSError):
+        memory.save(path)
+    assert HarvestMemory.load(path).iteration == 0
+    assert list(tmp_path.iterdir()) == [path]

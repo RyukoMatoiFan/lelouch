@@ -8,7 +8,7 @@ from typing import Optional
 import yaml
 from pydantic import BaseModel, Field
 
-# ── Hardcoded defaults (previously HarvestConfig) ─────────────────────────
+# Pipeline defaults
 TEMPERATURE = 0.7
 MAX_TOKENS = 4000
 LLM_TIMEOUT = 60
@@ -47,7 +47,7 @@ class Config(BaseModel):
         path = Path(path)
         if not path.exists():
             return cls()
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             data = yaml.safe_load(f) or {}
         return cls(**data)
 
@@ -64,5 +64,5 @@ class Config(BaseModel):
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         data = self.model_dump()
-        with open(path, "w") as f:
-            yaml.dump(data, f, default_flow_style=False, sort_keys=False)
+        with open(path, "w", encoding="utf-8") as f:
+            yaml.dump(data, f, default_flow_style=False, sort_keys=False, allow_unicode=True)

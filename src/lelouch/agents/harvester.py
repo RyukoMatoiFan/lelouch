@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+import math
+import re
 import shutil
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -14,7 +16,6 @@ from ..config import (
     MAX_CANDIDATES_PER_ITERATION,
     MIN_CLIP_DURATION,
     MIN_CONFIDENCE,
-    OUTPUT_DIR,
     Config,
 )
 from ..llm_client import LLMClient
@@ -25,11 +26,11 @@ from ..models.harvest import (
     HarvestResult,
     VideoCandidate,
 )
-from .frame_analyzer import FrameAnalyzer
+from .frame_analyzer import GRID_FRAMES, FrameAnalyzer
 from .harvest_memory import HarvestMemory
-from .search import VideoSearcher
+from .search import VideoSearcher, _detect_platform, canonicalize_url
 from .tool_defs import HARVEST_TOOLS
-from .video_clipper import VideoClipper
+from .video_clipper import MAX_VIDEO_DURATION, VideoClipper, check_ffmpeg
 
 logger = logging.getLogger(__name__)
 
@@ -104,7 +105,24 @@ Auto-scales to target duration. Raise if long videos are being skipped unnecessa
 - Call finish_harvest when done — don't just stop responding."""
 
 
-# ── Fallback: old hardcoded loop (used when model lacks tool support) ────
+_RESTRICTED = re.compile(
+    r"\bage[- ]?(?:restrict|gate|limit|verif)|sign in to confirm your age|"
+    r"\bgeo[- ]?(?:block|restrict)|not available in your country", re.I
+)
+_UNSUPPORTED_TOOLS = re.compile(
+    r"\b(?:tools?|function calling)\b.{0,60}(?:not supported|unsupported|not available)|"
+    r"(?:does not support|doesn't support|unsupported|unknown parameter|unrecognized request argument)"
+    r".{0,40}\b(?:tools?|function calling)\b", re.I
+)
+
+
+def _number(value: Any, default: float) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return number if math.isfinite(number) else default
+
 
 QUERY_GEN_SYSTEM_PROMPT = """\
 You are an expert search query generator for finding individual, downloadable video clips on the internet.
@@ -127,7 +145,7 @@ You are an expert search query generator for finding individual, downloadable vi
 
 - Query #1 MUST be the user's original request words (only fix grammar/typos), with "video" added
 - Mix broad and narrow queries, different synonyms and phrasings
-- Always differ from previously tried queries listed in the context
+- Avoid repeating queries listed in the context
 
 ## Output format
 
@@ -143,11 +161,15 @@ class VideoHarvester:
         config: Config,
         llm_client: LLMClient,
         event_callback: Optional[EventCallback] = None,
+        *,
+        resume: bool = False,
+        accept_on_refusal: bool = False,
     ):
         self.config = config
         self.llm = llm_client
         self.searcher = VideoSearcher()
-        self.analyzer = FrameAnalyzer(llm_client)
+        self.resume = resume
+        self.analyzer = FrameAnalyzer(llm_client, accept_on_refusal=accept_on_refusal)
         self.clipper = VideoClipper()
         self.clipper.set_progress_hook(self._on_download_progress)
         self.memory = HarvestMemory()
@@ -170,17 +192,28 @@ class VideoHarvester:
 
     # ── Public API ───────────────────────────────────────────────────
 
-    def harvest(self, request: HarvestRequest) -> HarvestResult:
+    def harvest(self, request: HarvestRequest, *, resume: bool | None = None) -> HarvestResult:
         """Run the autonomous harvest loop using LLM tool calling."""
+        try:
+            check_ffmpeg()
+            return self._harvest(request, self.resume if resume is None else resume)
+        finally:
+            self._cleanup()
+
+    def _harvest(self, request: HarvestRequest, resume: bool) -> HarvestResult:
+        state = Path(request.output_dir) / "harvest_state.json"
+        self.memory = HarvestMemory.load(state) if resume and state.exists() else HarvestMemory()
+        self._pending_candidates.clear()
+        self._platform_fails.clear()
         self._request = request
         self._stop = False
         self._effective_confidence = MIN_CONFIDENCE
         self._effective_criteria = list(request.content_criteria) if request.content_criteria else []
         self._effective_timeout = DOWNLOAD_TIMEOUT
         self._effective_retries = 1
-        from .video_clipper import MAX_VIDEO_DURATION
         self._effective_max_duration = max(MAX_VIDEO_DURATION, request.target_duration)
         self.clipper.format_override = None
+        self.analyzer.num_frames = GRID_FRAMES
         os.makedirs(request.output_dir, exist_ok=True)
 
         # Temp dirs inside output so user can find / clean them
@@ -192,27 +225,16 @@ class VideoHarvester:
 
         self.emit("start", request)
 
+        if resume and state.exists():
+            self.memory.export_dataset(state.with_name("dataset.jsonl"))
+            self.emit("resumed", self.memory)
         if self.config.llm.agentic_mode:
-            try:
-                self._run_agent_loop(request)
-            except Exception as e:
-                # If tool calling fails entirely (model doesn't support it),
-                # fall back to the old hardcoded loop
-                err_msg = str(e).lower()
-                if "tools" in err_msg or "tool" in err_msg or "function" in err_msg:
-                    logger.warning(
-                        "Tool calling not supported by model, falling back to legacy loop: %s", e
-                    )
-                    self.emit("log", "Model doesn't support tool calling, using legacy mode.")
-                    self._run_legacy_loop(request)
-                else:
-                    raise
+            self._run_agent_loop(request)
         else:
             self._run_legacy_loop(request)
 
         result = self._build_result(request)
         self.emit("complete", result)
-        self._cleanup()
         return result
 
     # ── Agent loop (tool calling) ────────────────────────────────────
@@ -224,6 +246,7 @@ class VideoHarvester:
             f"Find {request.target_duration:.0f} seconds of video footage.\n"
             f"Description: {request.description}\n"
             f"Content criteria: {criteria_str}\n\n"
+            f"Already collected: {self.memory.total_duration:.1f}s. "
             f"Start by searching, then process the most promising results."
         )
 
@@ -232,35 +255,58 @@ class VideoHarvester:
             {"role": "user", "content": user_msg},
         ]
 
-        for turn in range(MAX_AGENT_TURNS):
+        turns = min(request.max_iterations, MAX_AGENT_TURNS)
+        for turn in range(turns):
             if self._stop:
                 break
-            if self.memory.total_duration >= request.target_duration:
-                self.emit("log", "Target duration reached.")
+            if request.target_duration - self.memory.total_duration < MIN_CLIP_DURATION:
+                self.emit("log", "No room for another clip.")
                 break
 
-            response = self.llm.generate_with_tools(messages, HARVEST_TOOLS)
+            self.memory.iteration += 1
+            self.emit("iteration_start", self.memory.iteration)
+            try:
+                response = self.llm.generate_with_tools(messages, HARVEST_TOOLS)
+            except Exception as exc:
+                if turn != 0 or not _UNSUPPORTED_TOOLS.search(str(exc)):
+                    raise
+                self.memory.iteration -= 1
+                self.emit("log", "Model doesn't support tool calling, using legacy mode.")
+                self._run_legacy_loop(request)
+                return
             assistant_msg = response.choices[0].message
-
-            # Append the assistant message to history
-            messages.append(assistant_msg.model_dump(exclude_none=True))
-
-            tool_calls = assistant_msg.tool_calls
+            tool_calls = getattr(assistant_msg, "tool_calls", None)
             if not tool_calls:
                 # No tool calls — model is done or just chatting
                 if assistant_msg.content:
                     self.emit("log", f"Agent: {assistant_msg.content[:120]}")
                 break
 
+            messages.append({
+                "role": "assistant",
+                "content": assistant_msg.content,
+                "tool_calls": [
+                    {"id": tc.id, "type": "function",
+                     "function": {"name": tc.function.name, "arguments": tc.function.arguments or "{}"}}
+                    for tc in tool_calls
+                ],
+            })
             for tc in tool_calls:
                 fn_name = tc.function.name
                 try:
                     fn_args = json.loads(tc.function.arguments) if tc.function.arguments else {}
-                except json.JSONDecodeError:
+                    if not isinstance(fn_args, dict):
+                        fn_args = {}
+                except (json.JSONDecodeError, TypeError):
                     fn_args = {}
 
                 self.emit("log", f"Tool: {fn_name}({json.dumps(fn_args)[:100]})")
-                result_str = self._execute_tool(fn_name, fn_args)
+                remaining = request.target_duration - self.memory.total_duration
+                if fn_name == "process_video" and remaining < MIN_CLIP_DURATION:
+                    reason = "target_reached" if remaining <= 0 else "remaining_too_short"
+                    result_str = json.dumps({"skipped": True, "reason": reason})
+                else:
+                    result_str = self._execute_tool(fn_name, fn_args)
 
                 messages.append({
                     "role": "tool",
@@ -269,7 +315,7 @@ class VideoHarvester:
                 })
 
         else:
-            self.emit("log", f"Reached max agent turns ({MAX_AGENT_TURNS}), stopping.")
+            self.emit("log", f"Reached max agent turns ({turns}), stopping.")
 
     def _execute_tool(self, name: str, args: Dict[str, Any]) -> str:
         """Dispatch a tool call to the appropriate backend."""
@@ -309,6 +355,8 @@ class VideoHarvester:
                 return self._tool_set_max_video_duration(args.get("max_seconds", 1800))
             else:
                 return json.dumps({"error": f"Unknown tool: {name}"})
+        except OSError:
+            raise
         except Exception as e:
             logger.warning("Tool %s failed: %s", name, e)
             return json.dumps({"error": str(e)[:300]})
@@ -318,11 +366,13 @@ class VideoHarvester:
     def _tool_search_videos(self, query: str) -> str:
         """search_videos tool: DDG search + prefilter, return candidates."""
         self.emit("searching", query)
-        results = self.searcher.search(query, max_results=MAX_CANDIDATES_PER_ITERATION)
+        results = self.searcher.search(
+            query, max_results=MAX_CANDIDATES_PER_ITERATION,
+            seen_urls=self.memory.seen_urls | {c.url for c in self._pending_candidates},
+        )
         self.emit("search_done", query, len(results))
 
         results = self._prefilter(results)
-        self.memory.add_candidates(results)
         self.memory.tried_queries.append(query)
         self.emit("candidates_found", len(results))
 
@@ -350,15 +400,14 @@ class VideoHarvester:
         if not url:
             return json.dumps({"error": "No URL provided"})
 
-        # Build a VideoCandidate from the URL
-        candidate = None
-        for c in self._pending_candidates:
-            if c.url == url:
-                candidate = c
-                break
+        url = canonicalize_url(url)
+        if self.memory.is_url_seen(url):
+            return json.dumps({"skipped": True, "reason": "already_seen"})
+        candidate = next((c for c in self._pending_candidates if c.url == url), None)
+        if candidate:
+            self._pending_candidates.remove(candidate)
 
         if not candidate:
-            from .search import _detect_platform
             candidate = VideoCandidate(
                 url=url,
                 title=title or "Unknown",
@@ -416,7 +465,7 @@ class VideoHarvester:
 
     def _tool_refine_criteria(self, criteria: List[str], reasoning: str) -> str:
         """refine_criteria tool: update what the vision model looks for."""
-        if not criteria:
+        if not isinstance(criteria, list) or not criteria or not all(isinstance(c, str) for c in criteria):
             return json.dumps({"error": "criteria list cannot be empty"})
         old_criteria = list(self._effective_criteria)
         self._effective_criteria = criteria
@@ -430,7 +479,7 @@ class VideoHarvester:
 
     def _tool_adjust_confidence(self, min_confidence: float) -> str:
         """adjust_confidence tool: change the acceptance threshold."""
-        clamped = max(0.1, min(0.9, min_confidence))
+        clamped = max(0.1, min(0.9, _number(min_confidence, self._effective_confidence)))
         old = self._effective_confidence
         self._effective_confidence = clamped
         self.emit("log", f"Confidence threshold: {old:.2f} -> {clamped:.2f}")
@@ -455,8 +504,8 @@ class VideoHarvester:
             lower = reason.lower()
             if any(kw in lower for kw in (
                 "no match", "not found", "doesn't match", "does not match",
-                "no relevant", "content mismatch", "no .* found",
-            )):
+                "no relevant", "content mismatch",
+            )) or re.search(r"\bno .+ found\b", lower):
                 categories["content_mismatch"].append(reason)
             elif any(kw in lower for kw in ("confidence", "low confidence")):
                 categories["low_confidence"].append(reason)
@@ -466,8 +515,8 @@ class VideoHarvester:
                 categories["download_failure"].append(reason)
             elif any(kw in lower for kw in (
                 "unsupported", "platform", "unavailable", "private",
-                "removed", "blocked", "geo", "age", "skipping",
-            )):
+                "removed", "blocked", "skipping",
+            )) or _RESTRICTED.search(lower):
                 categories["platform_error"].append(reason)
             elif any(kw in lower for kw in ("too long", "too short", "duration")):
                 categories["duration_issue"].append(reason)
@@ -498,11 +547,11 @@ class VideoHarvester:
         changes: Dict[str, Any] = {}
         if timeout is not None:
             old_timeout = self._effective_timeout
-            self._effective_timeout = max(10, min(600, timeout))
+            self._effective_timeout = max(10, min(600, int(_number(timeout, old_timeout))))
             changes["timeout"] = {"old": old_timeout, "new": self._effective_timeout}
         if retries is not None:
             old_retries = self._effective_retries
-            self._effective_retries = max(1, min(5, retries))
+            self._effective_retries = max(1, min(5, int(_number(retries, old_retries))))
             changes["retries"] = {"old": old_retries, "new": self._effective_retries}
         if not changes:
             return json.dumps({"error": "No options provided (specify timeout and/or retries)"})
@@ -511,7 +560,7 @@ class VideoHarvester:
 
     def _tool_adjust_frame_sampling(self, num_frames: int) -> str:
         """adjust_frame_sampling tool: change keyframe count for vision analysis."""
-        clamped = max(4, min(24, num_frames))
+        clamped = max(4, min(24, int(_number(num_frames, self.analyzer.num_frames))))
         old = self.analyzer.num_frames
         self.analyzer.num_frames = clamped
         self.emit("log", f"Frame sampling: {old} -> {clamped} keyframes")
@@ -558,7 +607,7 @@ class VideoHarvester:
 
     def _tool_set_max_video_duration(self, max_seconds: int) -> str:
         """set_max_video_duration tool: change per-video duration limit."""
-        clamped = max(60, min(7200, max_seconds))
+        clamped = max(60, min(7200, int(_number(max_seconds, 1800))))
         old = self._effective_max_duration
         self._effective_max_duration = clamped
         self.emit("log", f"Max video duration: {old:.0f}s -> {clamped}s")
@@ -572,8 +621,9 @@ class VideoHarvester:
 
     def _run_legacy_loop(self, request: HarvestRequest) -> None:
         """Original hardcoded loop: generate queries → search → evaluate."""
-        while self.memory.total_duration < request.target_duration:
-            if self.memory.iteration >= request.max_iterations:
+        limit = self.memory.iteration + request.max_iterations
+        while request.target_duration - self.memory.total_duration >= MIN_CLIP_DURATION:
+            if self.memory.iteration >= limit:
                 self.emit(
                     "log",
                     f"Reached max iterations ({request.max_iterations}), stopping.",
@@ -592,13 +642,12 @@ class VideoHarvester:
             for q in queries:
                 self.emit("searching", q)
                 results = self.searcher.search(
-                    q, max_results=MAX_CANDIDATES_PER_ITERATION
+                    q, max_results=MAX_CANDIDATES_PER_ITERATION, seen_urls=self.memory.seen_urls
                 )
                 self.emit("search_done", q, len(results))
                 candidates.extend(results)
 
             candidates = self._prefilter(candidates)
-            self.memory.add_candidates(candidates)
             self.emit("candidates_found", len(candidates))
 
             if not candidates:
@@ -607,7 +656,7 @@ class VideoHarvester:
 
             # Step 3 — evaluate each candidate
             for candidate in candidates:
-                if self.memory.total_duration >= request.target_duration:
+                if request.target_duration - self.memory.total_duration < MIN_CLIP_DURATION:
                     break
 
                 self.emit("evaluating", candidate)
@@ -627,6 +676,16 @@ class VideoHarvester:
         self, candidate: VideoCandidate, request: HarvestRequest
     ) -> None:
         """Download, analyze, and potentially clip a single candidate."""
+        candidate.url = canonicalize_url(candidate.url)
+        accepted_before = len(self.memory.accepted_clips)
+        self._process_candidate(candidate, request)
+        self.memory.add_candidates([candidate])
+        output = Path(request.output_dir)
+        self.memory.save(output / "harvest_state.json")
+        if len(self.memory.accepted_clips) > accepted_before:
+            self.memory.export_dataset(output / "dataset.jsonl")
+
+    def _process_candidate(self, candidate: VideoCandidate, request: HarvestRequest) -> None:
         platform = candidate.platform or "unknown"
 
         # Skip platforms that keep failing
@@ -641,7 +700,7 @@ class VideoHarvester:
             # Pre-check: extract info to get duration (fast, no download)
             self.emit("checking_info", candidate)
             try:
-                info = self.clipper.get_video_info(candidate.url)
+                info = self.clipper.get_video_info(candidate.url, timeout=self._effective_timeout)
                 vid_duration = info.get("duration") or 0
                 self.emit("info_ready", candidate, vid_duration)
 
@@ -659,8 +718,8 @@ class VideoHarvester:
                 if any(s in err_str for s in (
                     "unsupported url", "not a valid url", "no video",
                     "is not available", "private video", "removed",
-                    "blocked", "geo", "age",
-                )):
+                    "blocked",
+                )) or _RESTRICTED.search(err_str):
                     reason = f"Unsupported: {str(e)[:80]}"
                     self.memory.add_rejected(candidate.url, reason)
                     self.emit("clip_rejected", candidate, reason)
@@ -670,13 +729,9 @@ class VideoHarvester:
 
             # Download
             self.emit("downloading", candidate)
-            video_path = os.path.join(
-                self._temp_dir,
-                f"dl_{self.memory.iteration}_{id(candidate)}",
-            )
             video_path = self.clipper.download_video(
                 candidate.url,
-                video_path,
+                os.path.join(self._temp_dir, "video"),
                 timeout=self._effective_timeout,
                 retries=self._effective_retries,
             )
@@ -710,7 +765,14 @@ class VideoHarvester:
                 clips = self._create_clips(
                     video_path, candidate, analysis, request, duration
                 )
+                if not clips:
+                    reason = "No usable clips"
+                    self.memory.add_rejected(candidate.url, reason)
+                    self.emit("clip_rejected", candidate, reason)
                 for clip in clips:
+                    clip.description = analysis.description
+                    clip.criteria = list(active_criteria)
+                    clip.platform = platform
                     self.memory.add_accepted(clip, source_query=candidate.source_query)
                     self.emit("clip_accepted", clip)
                 # Success — reset platform fail counter
@@ -757,19 +819,19 @@ class VideoHarvester:
             segments = [(0.0, video_duration)]
 
         clips: List[ClipResult] = []
-        clip_idx = len(self.memory.accepted_clips)
-
+        indices = (
+            int(match[1]) for path in Path(request.output_dir).glob("clip_*.mp4")
+            if (match := re.fullmatch(r"clip_(\d+)\.mp4", path.name, re.I))
+        )
+        clip_idx = max(indices, default=-1) + 1
+        remaining = request.target_duration - self.memory.total_duration
         for start, end in segments:
+            if remaining < MIN_CLIP_DURATION:
+                break
+            end = min(end, video_duration, start + remaining)
             seg_duration = end - start
             if seg_duration < MIN_CLIP_DURATION:
                 continue
-
-            # Check if we'd exceed target
-            remaining = request.target_duration - self.memory.total_duration
-            if remaining <= 0:
-                break
-            if seg_duration > remaining:
-                end = start + remaining
 
             clip_filename = f"clip_{clip_idx:04d}.mp4"
             clip_path = os.path.join(request.output_dir, clip_filename)
@@ -786,6 +848,7 @@ class VideoHarvester:
                     confidence=analysis.confidence,
                 )
                 clips.append(clip)
+                remaining -= clip.duration
                 clip_idx += 1
             except Exception as e:
                 logger.warning("Failed to clip %s [%.1f-%.1f]: %s", video_path, start, end, e)
@@ -801,7 +864,7 @@ class VideoHarvester:
             f"Target content: {request.description}\n"
             f"Content criteria: {request.content_criteria}\n\n"
             f"Current state:\n{memory_ctx}\n\n"
-            f"Generate diverse queries that differ from previously tried ones. "
+            f"Generate diverse queries without repeating any in the context. "
             f"Include both broad and specific queries."
         )
 
@@ -825,15 +888,14 @@ class VideoHarvester:
 
     def _prefilter(self, candidates: List[VideoCandidate]) -> List[VideoCandidate]:
         """Remove duplicates, already-seen URLs, and too-short videos."""
-        seen_urls: set[str] = set()
+        seen_urls = self.memory.seen_urls | {c.url for c in self._pending_candidates}
         filtered: List[VideoCandidate] = []
 
         for c in candidates:
             if not c.url:
                 continue
+            c.url = canonicalize_url(c.url)
             if c.url in seen_urls:
-                continue
-            if self.memory.is_url_seen(c.url):
                 continue
             # Skip very short videos (< MIN_CLIP_DURATION)
             if c.duration and c.duration < MIN_CLIP_DURATION:
@@ -860,5 +922,6 @@ class VideoHarvester:
         if temp_parent and Path(temp_parent).name == ".lelouch_temp":
             try:
                 shutil.rmtree(temp_parent, ignore_errors=True)
+                self._temp_dir = ""
             except OSError:
                 pass

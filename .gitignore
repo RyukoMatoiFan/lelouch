@@ -52,3 +52,6 @@ harvest_output/
 # OS
 .DS_Store
 Thumbs.db
+
+/.private/
+/.pytest_cache/

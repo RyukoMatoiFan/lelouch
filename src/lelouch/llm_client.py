@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
-import os
+import time
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -41,6 +41,8 @@ _PREFIX_TO_ENV_VAR = {
 
 # Models that don't use a prefix but can be identified by name start
 _NAME_TO_ENV_VAR = {
+    "gemini-": "GEMINI_API_KEY",
+    "grok-": "XAI_API_KEY",
     "gpt": "OPENAI_API_KEY",
     "o1": "OPENAI_API_KEY",
     "o3": "OPENAI_API_KEY",
@@ -60,32 +62,11 @@ def _detect_env_var(model: str) -> str | None:
     return None
 
 
-def _set_provider_key(model: str, api_key: str) -> None:
-    """Set API key in the correct env var for the model's provider.
-
-    Many LiteLLM providers (especially OpenRouter) only read from env vars,
-    not from the api_key parameter. Belt-and-suspenders: we set both.
-    """
-    env_var = _detect_env_var(model)
-    if env_var:
-        os.environ[env_var] = api_key
-
-
 def _prepare_model(model: str, api_base: str | None) -> str:
     """Add openai/ prefix for custom base URLs with unknown model names."""
     if api_base and not any(model.startswith(p) for p in _KNOWN_PREFIXES):
         return f"openai/{model}"
     return model
-
-
-def _should_pass_api_base(model: str, api_base: str | None) -> bool:
-    """Only pass api_base for models that need it.
-
-    OpenRouter is handled internally by LiteLLM — never pass api_base for it.
-    """
-    if not api_base:
-        return False
-    return not model.startswith("openrouter/")
 
 
 class LLMClient:
@@ -94,7 +75,8 @@ class LLMClient:
     Supports separate providers/keys for text and vision models.
     """
 
-    def __init__(self, config: Config):
+    def __init__(self, config: Config, retries: int = 2):
+        self.retries = max(0, retries)
         cfg = config.llm
 
         # Text model setup
@@ -109,12 +91,6 @@ class LLMClient:
         self.vision_api_key = vision_api_key
         self.vision_api_base = vision_api_base
 
-        # Set env vars for both providers (required by OpenRouter, others)
-        if self.text_api_key:
-            _set_provider_key(self.text_model, self.text_api_key)
-        if self.vision_api_key:
-            _set_provider_key(self.vision_model, self.vision_api_key)
-
         litellm.set_verbose = False
         litellm.suppress_debug_info = True
         logging.getLogger("LiteLLM").setLevel(logging.WARNING)
@@ -128,21 +104,36 @@ class LLMClient:
             messages.append({"role": "system", "content": system_prompt})
         messages.append({"role": "user", "content": prompt})
 
-        kwargs = {
-            "model": self.text_model,
-            "messages": messages,
-            "temperature": TEMPERATURE,
-            "max_tokens": MAX_TOKENS,
-            "timeout": LLM_TIMEOUT,
-        }
+        return self._complete(messages).choices[0].message.content
 
-        if self.text_api_key:
-            kwargs["api_key"] = self.text_api_key
-        if _should_pass_api_base(self.text_model, self.text_api_base):
-            kwargs["api_base"] = self.text_api_base
-
-        response = litellm.completion(**kwargs)
-        return response.choices[0].message.content
+    def _complete(self, messages: list, *, vision: bool = False, **kwargs) -> ModelResponse:
+        for attempt in range(self.retries + 1):
+            try:
+                response = litellm.completion(
+                    model=self.vision_model if vision else self.text_model,
+                    api_key=self.vision_api_key if vision else self.text_api_key,
+                    api_base=self.vision_api_base if vision else self.text_api_base,
+                    messages=messages, temperature=TEMPERATURE, max_tokens=MAX_TOKENS,
+                    timeout=LLM_TIMEOUT, num_retries=0, **kwargs,
+                )
+                break
+            except Exception as exc:
+                transient = (
+                    isinstance(exc, (TimeoutError, ConnectionError))
+                    or getattr(exc, "status_code", None) in (429, 502, 503)
+                    or re.search(r"\b(429|502|503)\b|timeout|timed out|connection", str(exc), re.I)
+                )
+                if not transient or attempt == self.retries:
+                    raise
+                time.sleep(2 ** attempt)
+        if not getattr(response, "choices", None):
+            raise RuntimeError("LLM returned no choices")
+        message = getattr(response.choices[0], "message", None)
+        if getattr(message, "content", None) is None and not (
+            "tools" in kwargs and getattr(message, "tool_calls", None)
+        ):
+            raise RuntimeError("LLM returned no message content")
+        return response
 
     def generate_with_images(
         self,
@@ -169,21 +160,7 @@ class LLMClient:
             messages.append({"role": "system", "content": system_prompt})
         messages.append({"role": "user", "content": content})
 
-        kwargs = {
-            "model": self.vision_model,
-            "messages": messages,
-            "temperature": TEMPERATURE,
-            "max_tokens": MAX_TOKENS,
-            "timeout": LLM_TIMEOUT,
-        }
-
-        if self.vision_api_key:
-            kwargs["api_key"] = self.vision_api_key
-        if _should_pass_api_base(self.vision_model, self.vision_api_base):
-            kwargs["api_base"] = self.vision_api_base
-
-        response = litellm.completion(**kwargs)
-        return response.choices[0].message.content
+        return self._complete(messages, vision=True).choices[0].message.content
 
     def generate_with_tools(
         self,
@@ -201,22 +178,7 @@ class LLMClient:
         Returns:
             Raw ModelResponse — caller manages message history.
         """
-        kwargs = {
-            "model": self.text_model,
-            "messages": messages,
-            "tools": tools,
-            "tool_choice": tool_choice,
-            "temperature": TEMPERATURE,
-            "max_tokens": MAX_TOKENS,
-            "timeout": LLM_TIMEOUT,
-        }
-
-        if self.text_api_key:
-            kwargs["api_key"] = self.text_api_key
-        if _should_pass_api_base(self.text_model, self.text_api_base):
-            kwargs["api_base"] = self.text_api_base
-
-        return litellm.completion(**kwargs)
+        return self._complete(messages, tools=tools, tool_choice=tool_choice)
 
     def generate_json(
         self, prompt: str, system_prompt: Optional[str] = None

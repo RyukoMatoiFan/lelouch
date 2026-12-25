@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+import shutil
 import subprocess
+import time
+from uuid import uuid4
 import warnings
 from pathlib import Path
 
@@ -25,6 +29,12 @@ MAX_VIDEO_DURATION = 600  # 10 minutes
 # 18 = YouTube 360p MP4, 22 = YouTube 720p MP4.
 # Falls back to best single stream ≤480p, then anything.
 _FORMAT = "18/22/best[height<=480]/best"
+
+
+def check_ffmpeg() -> None:
+    missing = [exe for exe in ("ffmpeg", "ffprobe") if not shutil.which(exe)]
+    if missing:
+        raise RuntimeError(f"Missing from PATH: {', '.join(missing)}. Install FFmpeg before harvesting.")
 
 
 class _YDLLogger:
@@ -58,7 +68,7 @@ class VideoClipper:
         """Set a callback for download progress: hook(downloaded_mb, pct, speed, eta)."""
         self._progress_hook = hook
 
-    def get_video_info(self, url: str) -> dict:
+    def get_video_info(self, url: str, timeout: int = 120) -> dict:
         """Extract video info (duration, title, formats) without downloading.
 
         Returns the info dict or raises RuntimeError.
@@ -66,8 +76,9 @@ class VideoClipper:
         ydl_opts = {
             "quiet": True,
             "no_warnings": True,
-            "no_check_certificates": True,
-            "socket_timeout": 15,
+            "noplaylist": True,
+            "no_color": True,
+            "socket_timeout": min(timeout, 60),
             "logger": _ydl_logger,
         }
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -84,33 +95,36 @@ class VideoClipper:
         Returns the path to the downloaded file.
         Raises RuntimeError if the download fails or produces an empty file.
         """
+        deadline = time.monotonic() + timeout
+
+        def progress(data: dict) -> None:
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"Download exceeded {timeout}s")
+            self._ydl_progress_adapter(data)
+
+        base = Path(output_path)
+        output_path = str(base.with_name(f"{base.stem}_{uuid4().hex}"))
         fmt = self.format_override or _FORMAT
         ydl_opts = {
             "format": fmt,
-            "outtmpl": output_path,
+            "outtmpl": output_path + ".%(ext)s",
+            "progress_hooks": [progress],
             "quiet": True,
             "no_warnings": True,
-            "socket_timeout": min(timeout, 20),
+            "socket_timeout": min(timeout, 60),
             "retries": retries,
             "fragment_retries": retries,
             "extractor_retries": retries,
             "file_access_retries": retries,
-            "no_check_certificates": True,
+            "noplaylist": True,
+            "no_color": True,
             "logger": _ydl_logger,
         }
-
-        if self._progress_hook:
-            ydl_opts["progress_hooks"] = [self._ydl_progress_adapter]
 
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             ydl.download([url])
 
-        actual_path = self._find_downloaded_file(output_path)
-        p = Path(actual_path)
-        if not p.exists() or p.stat().st_size == 0:
-            raise RuntimeError("Downloaded file is empty or missing")
-
-        return actual_path
+        return self._find_downloaded_file(output_path)
 
     def _ydl_progress_adapter(self, d: dict) -> None:
         """Translate yt-dlp progress dict to our hook callback."""
@@ -133,17 +147,12 @@ class VideoClipper:
     @staticmethod
     def _find_downloaded_file(output_path: str) -> str:
         """Locate the file yt-dlp actually wrote (it may change the extension)."""
-        base = Path(output_path)
-        if base.exists():
-            return str(base)
-        for ext in (".mp4", ".webm", ".mkv", ".flv", ".mp4.part"):
+        base = Path(output_path.removesuffix(".%(ext)s"))
+        for ext in (".mp4", ".webm", ".mkv", ".mov", ".m4v", ".flv", ".avi", ".ts", ".mpeg"):
             candidate = base.with_suffix(ext)
-            if candidate.exists():
+            if candidate.is_file() and candidate.stat().st_size:
                 return str(candidate)
-        matches = list(base.parent.glob(f"{base.stem}.*"))
-        if matches:
-            return str(matches[0])
-        return output_path
+        raise RuntimeError("No completed media file found")
 
     def clip(
         self,
@@ -152,22 +161,21 @@ class VideoClipper:
         start: float,
         end: float,
     ) -> str:
-        """Trim a video segment using ffmpeg (stream copy, fast)."""
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-ss", f"{start:.2f}",
-            "-to", f"{end:.2f}",
-            "-i", input_path,
-            "-c", "copy",
-            "-avoid_negative_ts", "make_zero",
-            output_path,
-        ]
-        result = subprocess.run(cmd, capture_output=True, text=True)
-        if result.returncode != 0:
-            logger.error("ffmpeg clip failed: %s", result.stderr[-500:])
-            raise RuntimeError(f"ffmpeg clip failed: {result.stderr[-200:]}")
-        return output_path
+        """Try stream copy first, then transcode incompatible streams."""
+        if not (0 <= start < end and math.isfinite(end)):
+            raise ValueError("Expected 0 <= start < end with finite timestamps")
+        cmd = ["ffmpeg", "-y", "-ss", str(start), "-t", str(end - start), "-i", input_path]
+        for codec in (
+            ["-c", "copy", "-avoid_negative_ts", "make_zero"],
+            ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-c:a", "aac"],
+        ):
+            result = subprocess.run(
+                [*cmd, *codec, output_path], capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=180,
+            )
+            if result.returncode == 0:
+                return output_path
+        raise RuntimeError(f"ffmpeg clip failed: {result.stderr[-200:]}")
 
     def get_duration(self, path: str) -> float:
         """Get video duration in seconds via ffprobe."""
@@ -178,7 +186,8 @@ class VideoClipper:
             "-show_format",
             path,
         ]
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        result = subprocess.run(cmd, capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", timeout=60)
         if result.returncode != 0:
             raise RuntimeError(f"ffprobe failed: {result.stderr[-200:]}")
         info = json.loads(result.stdout)

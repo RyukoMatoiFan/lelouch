@@ -5,10 +5,12 @@ from __future__ import annotations
 import logging
 import re
 import time
+from contextlib import nullcontext
 from typing import List
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse
 
 from ddgs import DDGS
+from ddgs.exceptions import RatelimitException, TimeoutException
 
 from ..config import SAFESEARCH, SEARCH_REGION
 from ..models.harvest import VideoCandidate
@@ -54,50 +56,71 @@ _REJECT_PATH_PATTERNS = [
 ]
 
 
+def _domain(host: str) -> str:
+    host = host.removeprefix("www.").removeprefix("m.")
+    return "youtube.com" if host == "music.youtube.com" else host
+
+
+def canonicalize_url(url: str) -> str:
+    """Return a stable identity for a video, preserving unrelated query fields."""
+    parsed = urlparse(url.strip())
+    if not parsed.hostname or parsed.scheme not in ("http", "https"):
+        return url
+    host = _domain(parsed.hostname)
+    path = parsed.path
+    netloc = parsed.netloc
+    query = parse_qsl(parsed.query, keep_blank_values=True)
+    if host in {"youtube.com", "youtu.be"}:
+        netloc = "www.youtube.com"
+        video_id = None
+        if host == "youtu.be":
+            video_id = path.strip("/").split("/")[0]
+        elif path.rstrip("/") == "/watch":
+            video_id = next((v for k, v in query if k == "v" and v.strip()), None)
+        if video_id:
+            return "https://www.youtube.com/watch?" + urlencode({"v": video_id})
+    elif host in {"vk.com", "vkvideo.ru", "tiktok.com"}:
+        netloc = host
+    tracking = {"si", "feature", "t", "pp"}
+    if path.startswith(("/shorts/", "/live/", "/video", "/clip")) or "/video/" in path:
+        tracking.add("list")
+    query = [(k, v) for k, v in query if not k.lower().startswith("utm_")
+             and k.lower() not in tracking]
+    return parsed._replace(scheme="https", netloc=netloc, path=path,
+                           query=urlencode(query), fragment="").geturl()
+
+
 def _is_video_url(url: str) -> bool:
     """Check if a URL points to a video page on a known platform."""
     try:
         parsed = urlparse(url)
-        domain = parsed.hostname or ""
-        # Strip www. / m. for matching
-        bare = domain
-        for prefix in ("www.", "m."):
-            if bare.startswith(prefix):
-                bare = bare[len(prefix):]
-        # Check domain
-        if domain not in _VIDEO_DOMAINS and bare not in _VIDEO_DOMAINS:
-            return False
-        path = parsed.path
-        # Reject bare domain / homepage
-        if len(path) <= 1:
-            return False
-        # youtu.be is always a video link
-        if bare == "youtu.be":
-            return True
-        # Reject known non-video paths
-        for pattern in _REJECT_PATH_PATTERNS:
-            if pattern.search(path):
-                # Exception: /@user/video/123 is a valid TikTok video
-                if pattern.pattern == r"^/@" and "/video/" in path:
-                    continue
-                return False
-        # VK: only accept paths containing /video (not community pages)
-        if bare == "vk.com" and "/video" not in path:
-            return False
-        return True
-    except Exception:
+        bare = _domain(parsed.hostname or "")
+    except ValueError:
         return False
+    path = parsed.path
+    if parsed.scheme not in ("http", "https") or bare not in _VIDEO_DOMAINS or not path.strip("/"):
+        return False
+    for pattern in _REJECT_PATH_PATTERNS:
+        if pattern.search(path):
+            if pattern.pattern == r"^/@" and bare == "tiktok.com" and "/video/" in path:
+                continue
+            return False
+    if bare == "youtu.be":
+        return bool(re.fullmatch(r"/[\w-]+/?", path))
+    if bare == "youtube.com" and path.rstrip("/") == "/watch":
+        return any(v.strip() for v in parse_qs(parsed.query).get("v", []))
+    if bare in {"vk.com", "vkvideo.ru"}:
+        return bool(re.fullmatch(r"/(?:video|clip)-?\d+_\d+/?", path))
+    return True
 
 
 def _detect_platform(url: str) -> str:
     """Extract platform name from URL."""
     try:
-        host = urlparse(url).hostname or ""
-        host = host.lstrip("www.").lstrip("m.")
-        parts = host.split(".")
-        return parts[0] if parts else "unknown"
-    except Exception:
+        host = _domain(urlparse(url).hostname or "")
+    except ValueError:
         return "unknown"
+    return {"youtu.be": "youtube", "vkvideo.ru": "vk"}.get(host, host.split(".")[0] or "unknown")
 
 
 def _parse_duration(duration_str: str | None) -> float | None:
@@ -126,28 +149,32 @@ class VideoSearcher:
         self._min_delay = 2.0  # seconds between DDG requests
         self._max_retries = 3
 
-    def search(self, query: str, max_results: int = 10) -> List[VideoCandidate]:
+    def search(self, query: str, max_results: int = 10, *,
+               seen_urls: set[str] | None = None) -> List[VideoCandidate]:
         """Text-search DDG, filter results for video platform URLs."""
         # Request more results than needed since we filter non-video URLs
-        fetch_count = max_results * 4
+        seen = {canonicalize_url(url) for url in seen_urls or ()}
+        fetch_count = max_results * 4 + len(seen)
 
         for attempt in range(self._max_retries):
             self._rate_limit()
             try:
-                results = list(DDGS().text(
-                    query,
-                    safesearch=SAFESEARCH,
-                    region=SEARCH_REGION,
-                    max_results=fetch_count,
-                ))
+                client = DDGS()
+                with client if hasattr(client, "__enter__") else nullcontext(client) as ddgs:
+                    results = list(ddgs.text(
+                        query, safesearch=SAFESEARCH, region=SEARCH_REGION, max_results=fetch_count,
+                    ))
                 break
             except Exception as e:
                 err_str = str(e).lower()
-                if "ratelimit" in err_str or "429" in err_str:
-                    wait = self._min_delay * (2 ** attempt)
-                    logger.info("Rate limited on %r, retrying in %.0fs (%d/%d)",
-                                query, wait, attempt + 1, self._max_retries)
-                    time.sleep(wait)
+                if "no results found" in err_str:
+                    return []
+                transient = isinstance(e, (TimeoutException, RatelimitException, TimeoutError, ConnectionError))
+                if transient or any(word in err_str for word in (
+                    "ratelimit", "rate limit", "429", "timeout", "timed out", "connection",
+                )):
+                    if attempt + 1 < self._max_retries:
+                        time.sleep(self._min_delay * 2 ** attempt)
                     continue
                 logger.warning("Search failed for %r: %s", query, e)
                 return []
@@ -160,7 +187,12 @@ class VideoSearcher:
         for r in results:
             url = r.get("href", "")
             if _is_video_url(url):
+                url = canonicalize_url(url)
+                if url in seen:
+                    continue
+                seen.add(url)
                 candidates.append(VideoCandidate(
+                    duration=_parse_duration(str(r.get("duration") or "")),
                     url=url,
                     title=r.get("title", "Untitled"),
                     description=r.get("body"),
